@@ -1,81 +1,73 @@
 ﻿using SendEpsGrandia.Entities;
 using SendEpsGrandia.Helpers;
 using SendEpsGrandia.Repositories;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 
-namespace SendEpsGrandia
+namespace SendEpsGrandia;
+
+public class RelanzarEPSJobComprobante
 {
-    public class RelanzarEPSJobComprobante
+    private const int MaxConcurrency = 5;
+    private readonly EPSPrintDA _epsDA = new();
+
+    public ErrorServiceVM ExecuteProcess() =>
+        ExecuteProcessAsync().GetAwaiter().GetResult();
+
+    public async Task<ErrorServiceVM> ExecuteProcessAsync(CancellationToken cancellationToken = default)
     {
-        private readonly EPSPrintDA epsDA = new EPSPrintDA();
-
-        public ErrorServiceVM ExecuteProcess()
+        try
         {
-            try
+            var jobsList = _epsDA.GetManagementEPS(11);
+
+            if (jobsList is not { Count: > 0 })
             {
-                List<EPSJobVM> jobsList = epsDA.GetManagementEPS(11);
-
-                if (jobsList == null || !jobsList.Any())
-                {
-                    return new ErrorServiceVM
-                    {
-                        P_NCODE = "0",
-                        P_SMESSAGE = "No existen registros pendientes por procesar."
-                    };
-                }
-
-                ParallelOptions parallelOptions = new ParallelOptions
-                {
-                    MaxDegreeOfParallelism = 5
-                };
-
-                Parallel.ForEach(jobsList, parallelOptions, job =>
-                {
-                    try
-                    {
-                        job.NRESEND = 2;
-                        ErrorServiceVM result = PolicyGenerate(job).GetAwaiter().GetResult();
-
-                        if (result != null && result.P_NCODE != "0")
-                        {
-                            LogControl.save("ExecuteProcess_Item", "Error en NIDHEADERPROC " + job.NIDHEADERPROC + ": " + result.P_SMESSAGE, "3");
-                        }
-                    }
-                    catch (Exception exTask)
-                    {
-                        LogControl.save("ExecuteProcess_Task", "Error en NIDHEADERPROC " + job.NIDHEADERPROC + ": " + exTask.ToString(), "3");
-                    }
-                });
-
                 return new ErrorServiceVM
                 {
                     P_NCODE = "0",
-                    P_SMESSAGE = "Proceso de relanzamiento finalizado correctamente para " + jobsList.Count + " registros."
+                    P_SMESSAGE = "No existen registros pendientes por procesar."
                 };
             }
-            catch (Exception ex)
+
+            var parallelOptions = new ParallelOptions
             {
-                LogControl.save("RelanzarEPSJobComprobante_Job", "Error al invocar la capa de datos: " + ex.ToString(), "3");
+                MaxDegreeOfParallelism = MaxConcurrency,
+                CancellationToken = cancellationToken
+            };
 
-                return new ErrorServiceVM
+            await Parallel.ForEachAsync(jobsList, parallelOptions, async (job, _) =>
+            {
+                try
                 {
-                    P_NCODE = "1",
-                    P_SMESSAGE = "Error interno en el proceso de relanzamiento: " + ex.Message
-                };
-            }
-        }
+                    job.NRESEND = 2;
+                    var result = await PolicyGenerate(job).ConfigureAwait(false);
 
-        public Task<ErrorServiceVM> PolicyGenerate(EPSJobVM job)
-        {
-            return SendDataEps(job);
-        }
+                    if (result is { P_NCODE: not "0" })
+                        LogControl.save("ExecuteProcess_Item", $"Error en NIDHEADERPROC {job.NIDHEADERPROC}: {result.P_SMESSAGE}", "3");
+                }
+                catch (Exception exTask)
+                {
+                    LogControl.save("ExecuteProcess_Task", $"Error en NIDHEADERPROC {job.NIDHEADERPROC}: {exTask}", "3");
+                }
+            }).ConfigureAwait(false);
 
-        public Task<ErrorServiceVM> SendDataEps(EPSJobVM job)
+            return new ErrorServiceVM
+            {
+                P_NCODE = "0",
+                P_SMESSAGE = $"Proceso de relanzamiento finalizado correctamente para {jobsList.Count} registros."
+            };
+        }
+        catch (Exception ex)
         {
-            return epsDA.SendDataEPS(job, 1);
+            LogControl.save("RelanzarEPSJobComprobante_Job", $"Error al invocar la capa de datos: {ex}", "3");
+
+            return new ErrorServiceVM
+            {
+                P_NCODE = "1",
+                P_SMESSAGE = $"Error interno en el proceso de relanzamiento: {ex.Message}"
+            };
         }
     }
+
+    public Task<ErrorServiceVM> PolicyGenerate(EPSJobVM job) => SendDataEps(job);
+
+    public Task<ErrorServiceVM> SendDataEps(EPSJobVM job) => _epsDA.SendDataEPS(job, 1);
 }

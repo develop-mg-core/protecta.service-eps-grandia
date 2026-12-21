@@ -1,187 +1,195 @@
-﻿using System;
+﻿using SendEpsGrandia.Helpers;
 using System.ComponentModel;
-using System.IO;
+using System.Diagnostics;
 using System.ServiceProcess;
 using System.Timers;
-using System.Configuration;
-using SendEpsGrandia.Util;
-using SendEpsGrandia.Helpers;
-using System.Threading.Tasks;
 
-namespace SendEpsGrandia
+namespace SendEpsGrandia;
+
+[DesignerCategory("Code")]
+public partial class EPSGenerate : ServiceBase
 {
-    public partial class EPSGenerate : ServiceBase
+    private static readonly Lock _fatalLogLock = new();
+    private static readonly string _fatalSeparator = new('-', 50);
+    private static int _globalHandlersRegistered;
+
+    private readonly SendDataEPSJobProcess _sendDataProcess = new();
+    private readonly SendComprobantesEpsProcess _sendComprobantesProcess = new();
+    private readonly RestaurarEstadosComprobantesEPS _restaurarEstadosProcess = new();
+    private readonly LiberarPolizasEPS _liberarPolizasProcess = new();
+    private readonly RelanzarEPSJobComprobante _relanzarProcess = new();
+
+    private readonly SlotPool _sendDataSlot = new(1);
+    private readonly SlotPool _sendComprobantesSlot = new(1);
+    private readonly SlotPool _restaurarEstadosSlot = new(1);
+    private readonly SlotPool _liberarPolizasSlot = new(1);
+    private readonly SlotPool _relanzarSlot = new(1);
+
+    private CancellationTokenSource _shutdownCts;
+    private readonly List<Task> _schedulerTasks = [];
+
+    public EPSGenerate()
     {
-        public EPSGenerate()
+        InitializeComponent();
+
+        if (Interlocked.Exchange(ref _globalHandlersRegistered, 1) == 0)
         {
-            InitializeComponent();
             AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
             TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;
         }
+    }
 
-        private static void CurrentDomain_UnhandledException(object sender, UnhandledExceptionEventArgs e)
+    private static void CurrentDomain_UnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        string detail = e.ExceptionObject is Exception ex
+            ? $"{ex.Message}\nStack Trace: {ex.StackTrace}"
+            : e.ExceptionObject?.ToString() ?? "Excepción desconocida";
+
+        LogError($"FATAL CRASH (UnhandledException): {detail}");
+
+        if (e.IsTerminating)
+            Environment.Exit(1);
+    }
+
+    private static void TaskScheduler_UnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
+    {
+        LogError($"FATAL CRASH (UnobservedTaskException): {e.Exception.Message}\nStack Trace: {e.Exception.StackTrace}");
+        e.SetObserved();
+    }
+
+    protected override void OnStart(string[] args)
+    {
+        try
         {
-            var ex = (Exception)e.ExceptionObject;
-            string msg = $"FATAL CRASH (UnhandledException): {ex.Message}\nStack Trace: {ex.StackTrace}";
-            LogError(msg);
+            _shutdownCts = new CancellationTokenSource();
+            _schedulerTasks.Clear();
 
-            if (e.IsTerminating)
-            {
-                Environment.Exit(1);
-            }
+            StartPeriodicJob("IntervalSendDataEPSJob", 10_000, () => OnTimerExecuteSendDataEPSJobProcess(this, null));
+            StartPeriodicJob("IntervalSendComprobantesEPS", 10_000, () => OnTimerExecuteSendComprobantesEPSJobPrintProcess(this, null));
+            StartPeriodicJob("IntervalRestaurarEstadosComprobanteEPS", 600_000, () => OnTimerExecuteRestaurarEstadosComprobanteEPSProcess(this, null));
+            StartPeriodicJob("IntervalLiberarPolizasEPS", 900_000, () => OnTimerExecuteLiberarPolizasEPSProcess(this, null));
+            StartPeriodicJob("IntervalRelanzarEPSComprobantes", 300_000, () => OnTimerExecuteRelanzarEPSComprobantesProcess(this, null));
         }
-
-        private static void TaskScheduler_UnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
+        catch (Exception ex)
         {
-            LogError($"FATAL CRASH (UnobservedTaskException): {e.Exception.Message}\nStack Trace: {e.Exception.StackTrace}");
-            e.SetObserved();
+            LogError($"Error crítico en OnStart: {ex}");
         }
+    }
 
-        protected override void OnStart(string[] args)
+    protected override void OnStop()
+    {
+        try
         {
+            _shutdownCts?.Cancel();
+
+            if (_schedulerTasks.Count > 0)
+                Task.WhenAll(_schedulerTasks).Wait(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception ex)
+        {
+            LogError($"Error en OnStop: {ex}");
+        }
+        finally
+        {
+            _schedulerTasks.Clear();
+            _shutdownCts?.Dispose();
+            _shutdownCts = null;
+        }
+    }
+
+    private void StartPeriodicJob(string configKey, int defaultIntervalMs, Action triggerAction)
+    {
+        int intervalMs = FormatHelper.ParsePositiveInt(ELog.obtainConfig(configKey), defaultIntervalMs);
+        var token = _shutdownCts.Token;
+
+        var loopTask = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(intervalMs));
             try
             {
-                ConfigureSendDataEPSJob(new ElapsedEventHandler(this.OnTimerExecuteSendDataEPSJobProcess));
-                ConfigureSendComprobantesEPS(new ElapsedEventHandler(this.OnTimerExecuteSendComprobantesEPSJobPrintProcess));
-                ConfigureRestaurarEstadosComprobanteEPS(new ElapsedEventHandler(this.OnTimerExecuteRestaurarEstadosComprobanteEPSProcess));
-                ConfigureLiberarPolizasEPS(new ElapsedEventHandler(this.OnTimerExecuteLiberarPolizasEPSProcess));
-                ConfigureRelanzarEPSComprobantes(new ElapsedEventHandler(this.OnTimerExecuteRelanzarEPSComprobantesProcess));
+                while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+                    triggerAction();
+            }
+            catch (OperationCanceledException)
+            {
+                // Detención controlada del servicio en OnStop
             }
             catch (Exception ex)
             {
-                LogError($"Error crítico en OnStart: {ex}");
+                LogError($"Error en bucle periódico ({configKey}): {ex}");
             }
-        }
+        }, token);
 
-        protected override void OnStop()
-        {
-        }
+        _schedulerTasks.Add(loopTask);
+    }
 
-        private void ConfigureSendDataEPSJob(ElapsedEventHandler method)
-        {
-            double interval = Convert.ToDouble(ConfigurationManager.AppSettings["IntervalSendDataEPSJob"]);
-            Timer timer = new Timer { Interval = interval };
-            timer.Elapsed += method;
-            timer.Start();
-        }
+    public void OnTimerExecuteSendDataEPSJobProcess(object sender, ElapsedEventArgs args)
+    {
+        _sendDataSlot.TryDispatch(
+            () => _sendDataProcess.ExecuteProcess(),
+            ex => LogError($"Error Timer SendDataEPS: {ex}"));
+    }
 
-        private void ConfigureSendComprobantesEPS(ElapsedEventHandler method)
-        {
-            double interval = Convert.ToDouble(ConfigurationManager.AppSettings["IntervalSendComprobantesEPS"]);
-            Timer timer = new Timer { Interval = interval };
-            timer.Elapsed += method;
-            timer.Start();
-        }
+    public void OnTimerExecuteSendComprobantesEPSJobPrintProcess(object sender, ElapsedEventArgs args)
+    {
+        _sendComprobantesSlot.TryDispatch(
+            () => _sendComprobantesProcess.ExecuteProcess(),
+            ex => LogError($"Error Timer ComprobantesEPS: {ex}"));
+    }
 
-        private void ConfigureRestaurarEstadosComprobanteEPS(ElapsedEventHandler method)
-        {
-            double interval = Convert.ToDouble(ConfigurationManager.AppSettings["IntervalRestaurarEstadosComprobanteEPS"]);
-            Timer timer = new Timer { Interval = interval };
-            timer.Elapsed += method;
-            timer.Start();
-        }
+    public void OnTimerExecuteRestaurarEstadosComprobanteEPSProcess(object sender, ElapsedEventArgs args)
+    {
+        _restaurarEstadosSlot.TryDispatch(
+            () => _restaurarEstadosProcess.ExecuteProcess(),
+            ex => LogError($"Error Timer RestaurarEstados: {ex}"));
+    }
 
-        private void ConfigureLiberarPolizasEPS(ElapsedEventHandler method)
-        {
-            double interval = Convert.ToDouble(ConfigurationManager.AppSettings["IntervalLiberarPolizasEPS"]);
-            Timer timer = new Timer { Interval = interval };
-            timer.Elapsed += method;
-            timer.Start();
-        }
+    public void OnTimerExecuteLiberarPolizasEPSProcess(object sender, ElapsedEventArgs args)
+    {
+        _liberarPolizasSlot.TryDispatch(
+            () => _liberarPolizasProcess.ExecuteProcess(),
+            ex => LogError($"Error Timer LiberarPolizas: {ex}"));
+    }
 
-        private void ConfigureRelanzarEPSComprobantes(ElapsedEventHandler method)
-        {
-            double interval = Convert.ToDouble(ConfigurationManager.AppSettings["IntervalRelanzarEPSComprobantes"]);
-            Timer timer = new Timer { Interval = interval };
-            timer.Elapsed += method;
-            timer.Start();
-        }
+    public void OnTimerExecuteRelanzarEPSComprobantesProcess(object sender, ElapsedEventArgs args)
+    {
+        var token = _shutdownCts?.Token ?? CancellationToken.None;
+        _relanzarSlot.TryDispatch(
+            () => _relanzarProcess.ExecuteProcessAsync(token),
+            ex => LogError($"Error Timer RelanzarEPS: {ex}"));
+    }
 
-        public void OnTimerExecuteSendDataEPSJobProcess(object sender, ElapsedEventArgs args)
+    private static void LogError(string message)
+    {
+        try
         {
-            try
+            LogControl.save("ManejadorExcepciones", message, "3");
+        }
+        catch { }
+
+        try
+        {
+            EventLog.WriteEntry("SendEPSGrandia", message, EventLogEntryType.Error);
+        }
+        catch { }
+
+        try
+        {
+            string basePath = ELog.obtainConfig("pathLog");
+            if (string.IsNullOrWhiteSpace(basePath))
+                return;
+
+            string fatalFolder = Path.Combine(basePath, "FATAL_CRASH");
+            string logFilePath = Path.Combine(fatalFolder, "SendEPSGrandia_Fatal.txt");
+
+            lock (_fatalLogLock)
             {
-                if (!SendDataEPSJob.IsBusy) SendDataEPSJob.RunWorkerAsync();
-            }
-            catch (Exception ex) { LogError($"Error Timer SendDataEPS: {ex}"); }
-        }
-
-        public void OnTimerExecuteSendComprobantesEPSJobPrintProcess(object sender, ElapsedEventArgs args)
-        {
-            try
-            {
-                if (!SendComprobantesEPSJob.IsBusy) SendComprobantesEPSJob.RunWorkerAsync();
-            }
-            catch (Exception ex) { LogError($"Error Timer ComprobantesEPS: {ex}"); }
-        }
-
-        public void OnTimerExecuteRestaurarEstadosComprobanteEPSProcess(object sender, ElapsedEventArgs args)
-        {
-            try
-            {
-                if (!RestaurarEstadosComprobanteEPS.IsBusy) RestaurarEstadosComprobanteEPS.RunWorkerAsync();
-            }
-            catch (Exception ex) { LogError($"Error Timer RestaurarEstados: {ex}"); }
-        }
-
-        public void OnTimerExecuteLiberarPolizasEPSProcess(object sender, ElapsedEventArgs args)
-        {
-            try
-            {
-                if (!LiberarPolizasEPS.IsBusy) LiberarPolizasEPS.RunWorkerAsync();
-            }
-            catch (Exception ex) { LogError($"Error Timer LiberarPolizas: {ex}"); }
-        }
-
-        public void OnTimerExecuteRelanzarEPSComprobantesProcess(object sender, ElapsedEventArgs args)
-        {
-            try
-            {
-                if (!RelanzarEPSJob.IsBusy) RelanzarEPSJob.RunWorkerAsync();
-            }
-            catch (Exception ex) { LogError($"Error Timer RelanzarEPS: {ex}"); }
-        }
-
-        private void SendDataEPSJob_DoWork(object sender, DoWorkEventArgs e)
-        {
-            new SendDataEPSJobProcess().ExecuteProcess();
-        }
-
-        private void SendComprobantesEPSJob_DoWork(object sender, DoWorkEventArgs e)
-        {
-            new SendComprobantesEpsProcess().ExecuteProcess();
-        }
-
-        private void RestaurarEstadosComprobanteEPS_DoWork(object sender, DoWorkEventArgs e)
-        {
-            new RestaurarEstadosComprobantesEPS().ExecuteProcess();
-        }
-
-        private void LiberarPolizasEPS_DoWork(object sender, DoWorkEventArgs e)
-        {
-            new LiberarPolizasEPS().ExecuteProcess();
-        }
-
-        private void RelanzarEPSJob_DoWork(object sender, DoWorkEventArgs e)
-        {
-            new RelanzarEPSJobComprobante().ExecuteProcess();
-        }
-
-        private static void LogError(string message)
-        {
-            try
-            {
-                LogControl.save("ManejadorExcepciones", message, "3");
-                System.Diagnostics.EventLog.WriteEntry("SendEPSGrandia", message, System.Diagnostics.EventLogEntryType.Error);
-
-                string logFilePath = @"D:\log\SendEpsGrandia\FATAL_CRASH\SendEPSGrandia_Fatal.txt";
-                Directory.CreateDirectory(Path.GetDirectoryName(logFilePath));
-                File.AppendAllText(logFilePath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}{new string('-', 50)}{Environment.NewLine}");
-            }
-            catch
-            {
-                // Silencioso total
+                Directory.CreateDirectory(fatalFolder);
+                File.AppendAllText(
+                    logFilePath,
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}{_fatalSeparator}{Environment.NewLine}");
             }
         }
+        catch { }
     }
 }

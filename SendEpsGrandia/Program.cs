@@ -1,22 +1,11 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using System.ServiceProcess;
+﻿using System.ServiceProcess;
 
-namespace SendEpsGrandia
+namespace SendEpsGrandia;
+
+internal static class Program
 {
-    static class Program
+    private static void Main(string[] args)
     {
-        static void Main(string[] args)
-        {
-            ServiceBase[] ServicesToRun;
-            ServicesToRun = new ServiceBase[]
-            {
-                new EPSGenerate()
-            };
-            ServiceBase.Run(ServicesToRun);
-        }
+        ServiceBase.Run([new EPSGenerate()]);
     }
 }

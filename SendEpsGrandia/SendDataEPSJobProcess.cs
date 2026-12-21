@@ -1,94 +1,43 @@
-﻿using Newtonsoft.Json;
-using SendEpsGrandia.Entities;
+﻿using SendEpsGrandia.Entities;
 using SendEpsGrandia.Helpers;
 using SendEpsGrandia.Repositories;
 using SendEpsGrandia.Util;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 
-namespace SendEpsGrandia
+namespace SendEpsGrandia;
+
+/// <summary>
+/// Procesa el envío de trabajos EPS en segundo plano de manera asíncrona.
+/// Garantiza la limitación estricta de hilos en paralelo mediante SlotPool.
+/// </summary>
+public class SendDataEPSJobProcess : GenericMethods
 {
-    /// <summary>
-    /// Procesa el envío de trabajos EPS en segundo plano de manera asíncrona.
-    /// Garantiza la limitación estricta de hilos en paralelo mediante SemaphoreSlim.
-    /// </summary>
-    public class SendDataEPSJobProcess : GenericMethods
+    private static readonly SlotPool _slotPool = new();
+    private readonly EPSPrintDA _epsPrintDA = new();
+
+    public void ExecuteProcess()
     {
-        private static SemaphoreSlim _semaphoreEps;
-        private static readonly object _lockObj = new object();
-        private readonly EPSPrintDA _epsPrintDA = new EPSPrintDA();
+        _slotPool.EnsureInitialized(() => FormatHelper.ParsePositiveInt(_epsPrintDA.GetParamConfig("HILOS_POLIZA_EPS"), 5));
 
-        /// <summary>
-        /// Método principal de ejecución del Job.
-        /// Obtiene el límite máximo de hilos desde la base de datos y calcula los espacios disponibles.
-        /// Extrae estrictamente la cantidad de trabajos que el sistema puede soportar en el momento actual
-        /// y delega su ejecución al ThreadPool de manera controlada.
-        /// </summary>
-        public void ExecuteProcess()
+        int slotsDisponibles = _slotPool.AvailableSlots;
+        if (slotsDisponibles <= 0)
+            return;
+
+        var jobsList = _epsPrintDA.GetJobList(slotsDisponibles);
+        if (jobsList is not { Count: > 0 })
+            return;
+
+        foreach (var job in jobsList)
         {
-            string paramHilos = _epsPrintDA.GetParamConfig("HILOS_POLIZA_EPS");
-            int maxLimit = (int.TryParse(paramHilos, out int val) && val > 0) ? val : 5;
-
-            // Inicialización segura con Double-Check Locking
-            if (_semaphoreEps == null)
+            if (!_slotPool.TryDispatch(
+                    () => PolicyGenerate(job),
+                    ex => LogControl.save("ExecuteProcess_Task", ex.ToString(), "3")))
             {
-                lock (_lockObj)
-                {
-                    if (_semaphoreEps == null)
-                    {
-                        _semaphoreEps = new SemaphoreSlim(maxLimit, maxLimit);
-                    }
-                }
+                break;
             }
-
-            // 1. Consultar únicamente la cantidad disponible para evitar bloqueos
-            int slotsDisponibles = _semaphoreEps.CurrentCount;
-
-            if (slotsDisponibles <= 0)
-                return;
-
-            // 2. Traer de la base de datos exactamente los registros que podemos atender AHORA
-            var jobsList = _epsPrintDA.GetJobList(slotsDisponibles);
-
-            if (jobsList == null || !jobsList.Any())
-                return;
-
-            foreach (var job in jobsList)
-            {
-                // 3. Adquirir el slot sin bloquear el hilo orquestador
-                if (!_semaphoreEps.Wait(0))
-                    break;
-
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await PolicyGenerate(job);
-                    }
-                    catch (Exception ex)
-                    {
-                        LogControl.save("ExecuteProcess_Task", ex.ToString(), "3");
-                    }
-                    finally
-                    {
-                        // 4. Liberar el slot para que el siguiente Timer tome el hilo libre
-                        _semaphoreEps.Release();
-                    }
-                });
-            }
-        }
-
-        public Task<ErrorServiceVM> PolicyGenerate(EPSJobVM job)
-        {
-            return SendDataEps(job);
-        }
-
-        public Task<ErrorServiceVM> SendDataEps(EPSJobVM job)
-        {
-            return _epsPrintDA.SendDataEPS(job);
         }
     }
+
+    public Task<ErrorServiceVM> PolicyGenerate(EPSJobVM job) => SendDataEps(job);
+
+    public Task<ErrorServiceVM> SendDataEps(EPSJobVM job) => _epsPrintDA.SendDataEPS(job);
 }

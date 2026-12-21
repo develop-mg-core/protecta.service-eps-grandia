@@ -1,98 +1,91 @@
-﻿using Oracle.ManagedDataAccess.Client;
-using System;
-using System.Collections.Generic;
+﻿using System.Collections.Frozen;
 using System.Configuration;
-using System.Data;
-using System.Data.Common;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 
-namespace SendEpsGrandia.Helpers
+namespace SendEpsGrandia.Helpers;
+
+public class ELog
 {
-    public class ELog
+    private static readonly FrozenDictionary<string, string> _appSettingsCache = LoadAppSettings();
+
+    private static FrozenDictionary<string, string> LoadAppSettings()
     {
-        public static string obtainConfig(string value)
+        try
         {
-            try
-            {
-                string configValue = System.Configuration.ConfigurationManager.AppSettings[value];
-                return configValue;
-            }
-            catch
-            {
-                return null;
-            }
+            var settings = ConfigurationManager.AppSettings;
+            return settings.AllKeys
+                .Where(k => !string.IsNullOrWhiteSpace(k))
+                .ToFrozenDictionary(
+                    k => k!,
+                    k => settings[k] ?? string.Empty,
+                    StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return FrozenDictionary<string, string>.Empty;
         }
     }
 
-
-    public class LogControl
+    public static string obtainConfig(string value)
     {
-        private static readonly object _fileLock = new object();
-        /// <summary>
-        /// Se guarda log de forma detallada, 
-        /// se coloca el campo de tipo log con el fin de tener detalle de este (1: seguimiento (Comentarios) / 2: json (request / response) / 3: error)
-        /// </summary>
-        public static void save(string method, string message, string typeLog, string provider = "PD") // 1: seguimiento / 2: json / 3: error
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        return _appSettingsCache.TryGetValue(value, out var configValue)
+            ? configValue
+            : null;
+    }
+}
+
+public class LogControl
+{
+    private static readonly Lock _fileLock = new();
+    private static readonly string _separator = new('=', 85);
+
+    /// <summary>
+    /// Guarda el log usando las rutas configuradas en App.config (pathLog1, pathLog2, pathLog3 o pathLog como respaldo).
+    /// Tipos: 1: seguimiento / 2: json / 3: error.
+    /// </summary>
+    public static void save(string method, string message, string typeLog, string provider = "PD")
+    {
+        try
         {
-            try
+            typeLog = typeLog == "1" ? "2" : typeLog;
+
+            string basePath = ResolveLogPath(typeLog);
+            if (string.IsNullOrWhiteSpace(basePath))
+                return;
+
+            DateTime now = DateTime.Now;
+            string safeMethod = string.IsNullOrWhiteSpace(method) ? "General" : method;
+            string folderPath = Path.Combine(basePath, now.ToString("yyyyMMdd"));
+            string filePath = Path.Combine(folderPath, $"{safeMethod}.txt");
+
+            // Se construye el texto fuera del lock para reducir el tiempo de bloqueo entre hilos
+            string entry =
+                $"{safeMethod} - {now:HH:mm:ss:ffff}{Environment.NewLine}" +
+                $"{message}{Environment.NewLine}" +
+                $"{_separator}{Environment.NewLine}{Environment.NewLine}";
+
+            lock (_fileLock)
             {
-                typeLog = typeLog == "1" ? "2" : typeLog;
-                string fecha = System.DateTime.Now.ToString("yyyyMMdd");
-                string hora = System.DateTime.Now.ToString("HH:mm:ss:ffff");
-
-                string path = string.Empty;
-
-                try
-                {
-                    path = System.Configuration.ConfigurationManager.AppSettings["pathLog" + typeLog];
-                }
-                catch
-                {
-                }
-
-                if (string.IsNullOrEmpty(path))
-                {
-                    switch (typeLog)
-                    {
-                        case "1": path = @"D:\log\SendEpsGrandia\qa\seguimiento\"; break;
-                        case "2": path = @"D:\log\SendEpsGrandia\qa\json\"; break;
-                        case "3": path = @"D:\log\SendEpsGrandia\qa\error\"; break;
-                        default: path = @"D:\log\SendEpsGrandia\"; break;
-                    }
-                }
-
-                path = Path.Combine(path, fecha);
-
-                provider = string.IsNullOrEmpty(provider) ? "PD" : provider;
-
-                string pathName = Path.Combine(path, method + ".txt");
-
-                lock (_fileLock)
-                {
-                    if (!Directory.Exists(path))
-                    {
-                        Directory.CreateDirectory(path);
-                    }
-
-                    using (StreamWriter sw = new StreamWriter(pathName, true))
-                    {
-                        sw.WriteLine(method + " - " + hora);
-                        sw.WriteLine(message);
-                        sw.WriteLine(new string('=', 85));
-                        sw.WriteLine("");
-                        sw.Flush();
-                    }
-                }
+                Directory.CreateDirectory(folderPath);
+                File.AppendAllText(filePath, entry);
             }
-            catch
-            {
-                // Silencioso
-            }
+        }
+        catch
+        {
+            // Silencioso para no interrumpir la ejecución del servicio
         }
     }
 
+    private static string ResolveLogPath(string typeLog)
+    {
+        string path = !string.IsNullOrWhiteSpace(typeLog)
+            ? ELog.obtainConfig($"pathLog{typeLog}")
+            : null;
+
+        return string.IsNullOrWhiteSpace(path)
+            ? ELog.obtainConfig("pathLog")
+            : path;
+    }
 }

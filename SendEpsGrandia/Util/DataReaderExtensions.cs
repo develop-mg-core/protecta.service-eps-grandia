@@ -1,72 +1,125 @@
-﻿using System;
-using System.Collections.Generic;
+﻿using System.Collections;
+using System.Collections.Frozen;
 using System.Data;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using System.Reflection;
 
-namespace SendEpsGrandia.Util
+namespace SendEpsGrandia.Util;
+
+public static class DataReaderExtensions
 {
-    public static class DataReaderExtensions
+    public static List<T> ReadRowsList<T>(this IDataReader reader) where T : new()
     {
-        public static List<T> ReadRowsList<T>(this IDataReader reader) where T : new()
-        {
-            System.Collections.Hashtable hashtable = GetProperties<T>();
-            List<T> entities = new List<T>();
+        if (reader is null)
+            return [];
 
-            while (reader.Read())
-            {
-                T newObject = reader.ReadFields<T>(hashtable);
-                entities.Add(newObject);
-            }
-            return entities;
+        List<T> entities = [];
+        PropertyInfo[] columnMap = null;
+
+        while (reader.Read())
+        {
+            columnMap ??= BuildColumnMap<T>(reader);
+            entities.Add(ReadRowWithMap<T>(reader, columnMap));
         }
 
-        public static T ReadFields<T>(this IDataReader reader, System.Collections.Hashtable properties = null) where T : new()
-        {
-            T entity = new T();
-            if (properties == null)
-            {
-                properties = GetProperties<T>();
-            }
+        return entities;
+    }
 
-            System.Reflection.PropertyInfo info;
-
-            for (int index = 0; index < reader.FieldCount; index++)
-            {
-                info = (System.Reflection.PropertyInfo)properties[reader.GetName(index)];
-                if ((info != null) && info.CanWrite)
-                {
-                    try
-                    {
-                        info.SetValue(entity, reader.GetValue(index) == DBNull.Value ? default(T) : reader.GetValue(index), null);
-                    }
-                    catch (Exception e)
-                    {
-                        throw new Exception(String.Format("Error de comptabilidad en la asignación del campo [Origen (Tipo) -> Destino (Tipo)] : {0}({1}) -> {2}({3})",
-                                            reader.GetName(index).ToString(),
-                                            reader.GetValue(index).GetType().Name,
-                                            info.Name,
-                                            info.PropertyType.Name
-                                            ),
-                                            e);
-
-                    }
-                }
-            }
+    public static T ReadFields<T>(this IDataReader reader, Hashtable properties = null) where T : new()
+    {
+        T entity = new();
+        if (reader is null)
             return entity;
+
+        var cachedProperties = properties is null ? TypePropertyCache<T>.Properties : null;
+
+        for (int index = 0; index < reader.FieldCount; index++)
+        {
+            string columnName = reader.GetName(index);
+            PropertyInfo info = properties is not null
+                ? properties[columnName] as PropertyInfo
+                : cachedProperties!.GetValueOrDefault(columnName);
+
+            if (info is { CanWrite: true })
+                AssignPropertyValue(entity, info, reader, index, columnName);
         }
 
-        private static System.Collections.Hashtable GetProperties<T>() where T : new()
+        return entity;
+    }
+
+    private static PropertyInfo[] BuildColumnMap<T>(IDataReader reader)
+    {
+        var properties = TypePropertyCache<T>.Properties;
+        var map = new PropertyInfo[reader.FieldCount];
+
+        for (int i = 0; i < map.Length; i++)
+            map[i] = properties.GetValueOrDefault(reader.GetName(i));
+
+        return map;
+    }
+
+    private static T ReadRowWithMap<T>(IDataReader reader, PropertyInfo[] columnMap) where T : new()
+    {
+        T entity = new();
+
+        for (int i = 0; i < columnMap.Length; i++)
         {
-            System.Collections.Hashtable properties = new System.Collections.Hashtable();
-            Type businessEntityType = typeof(T);
-            System.Reflection.PropertyInfo[] propertiesInfo = businessEntityType.GetProperties();
-            foreach (System.Reflection.PropertyInfo property in propertiesInfo)
+            PropertyInfo info = columnMap[i];
+            if (info is not null)
+                AssignPropertyValue(entity, info, reader, i, info.Name);
+        }
+
+        return entity;
+    }
+
+    private static void AssignPropertyValue<T>(T entity, PropertyInfo info, IDataReader reader, int index, string columnName)
+    {
+        object rawValue = reader.GetValue(index);
+
+        try
+        {
+            if (OracleDbHelper.IsOracleNull(rawValue))
             {
-                properties[property.Name] = property;
+                info.SetValue(entity, null);
+                return;
             }
-            return properties;
+
+            if (info.PropertyType.IsInstanceOfType(rawValue))
+            {
+                info.SetValue(entity, rawValue);
+                return;
+            }
+
+            Type targetType = Nullable.GetUnderlyingType(info.PropertyType) ?? info.PropertyType;
+            object convertedValue = targetType.IsEnum
+                ? Enum.ToObject(targetType, rawValue)
+                : Convert.ChangeType(rawValue, targetType);
+
+            info.SetValue(entity, convertedValue);
+        }
+        catch (Exception ex)
+        {
+            throw new Exception(
+                $"Error de compatibilidad en la asignación del campo [Origen (Tipo) -> Destino (Tipo)] : " +
+                $"{columnName}({rawValue?.GetType().Name ?? "NULL"}) -> {info.Name}({info.PropertyType.Name})",
+                ex);
+        }
+    }
+
+    private static class TypePropertyCache<T>
+    {
+        public static readonly FrozenDictionary<string, PropertyInfo> Properties = BuildProperties();
+
+        private static FrozenDictionary<string, PropertyInfo> BuildProperties()
+        {
+            var dict = new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var prop in typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (prop.CanWrite)
+                    dict[prop.Name] = prop;
+            }
+
+            return dict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
         }
     }
 }
